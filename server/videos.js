@@ -5,6 +5,7 @@ const realFetch = require('node-fetch');
 const { Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 const { DEFAULT_THUMB_DIR } = require('./thumbnails');
+const { ensurePlayable: realEnsurePlayable } = require('./video-compat');
 
 const DEFAULT_VIDEO_DIR = path.join(DEFAULT_THUMB_DIR, 'videos');
 const VIDEO_MAX_MB = Number(process.env.VIDEO_MAX_MB || 60);
@@ -30,6 +31,7 @@ async function downloadVideo(post, deps = {}) {
   const fetch = deps.fetch || realFetch;
   const videoDir = deps.videoDir || DEFAULT_VIDEO_DIR;
   const inflight = deps.inflight || sharedInflight;
+  const ensurePlayable = deps.ensurePlayable || realEnsurePlayable;
 
   if (!post || !post.video_url) return { status: 'error', error: 'no video_url' };
   const key = post.id != null ? post.id : post.shortcode;
@@ -77,6 +79,14 @@ async function downloadVideo(post, deps = {}) {
           // [R3-4] empty-body guard: never rename a 0-byte file to the final path.
           try { fs.unlinkSync(tmp); } catch { /* ENOENT ok */ }
           return { status: 'error', error: 'empty body' };
+        }
+        // Convert before publishing the cache path. Compatibility failures must
+        // still retain the original download, including unexpected helper errors.
+        let compat;
+        try { compat = await ensurePlayable(tmp, { fs }); }
+        catch { compat = { status: 'failed', codec: null }; }
+        if (compat?.status === 'failed') {
+          (deps.log || console.log)(`[video-compat] transcode_failed id=${key} codec=${compat.codec || 'unknown'}`);
         }
         fs.renameSync(tmp, file); // only after flush, only if non-empty
         return { status: 'cached', path: file };

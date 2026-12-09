@@ -395,6 +395,11 @@ async function runVideoSweep() {
   jobStatus.videoSweep.status = 'running';
   try {
     const t = await sweepVideos({ batchLimit: 100 });
+    try {
+      await require('./video-backfill').backfillPlayableVideos({ limit: 25 });
+    } catch (err) {
+      console.error('[video-compat] backfill_failed:', err.message);
+    }
     jobStatus.videoSweep.message = `Swept: ${t.cached} cached, ${t.expired} expired, ${t.skipped} skipped, ${t.errored} errored`;
     await runSortCatchUp();
   } catch (err) {
