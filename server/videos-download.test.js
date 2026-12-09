@@ -82,3 +82,47 @@ test('downloadVideo does NOT dedup concurrent fetches of the same id but differe
   assert.strictEqual(b.status, 'cached');
   assert.strictEqual(calls, 2, 'different urls for same id are each fetched (not deduped)');
 });
+
+test('downloadVideo checks the flushed temp before publishing the final cache path', async () => {
+  const original = Buffer.from('downloaded VP9');
+  const playable = Buffer.from('converted H264');
+  const final = path.join(DIR, '10.mp4');
+  let calls = 0;
+  const result = await downloadVideo({ id: 10, video_url: 'http://x/v.mp4' }, {
+    fs, fetch: fetchOf({ chunks: [original] }), videoDir: DIR, inflight: new Map(),
+    ensurePlayable: async tmp => {
+      calls++;
+      assert.strictEqual(path.dirname(tmp), DIR);
+      assert.ok(tmp.endsWith('.tmp'));
+      assert.deepStrictEqual(fs.readFileSync(tmp), original);
+      assert.ok(!fs.existsSync(final), 'cache is not exposed before conversion');
+      fs.writeFileSync(tmp, playable);
+      return { status: 'transcoded', codec: 'h264' };
+    },
+  });
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(result.status, 'cached');
+  assert.deepStrictEqual(fs.readFileSync(final), playable);
+});
+
+for (const throws of [false, true]) {
+  test(`downloadVideo caches the original when compatibility ${throws ? 'throws' : 'fails'}`, async () => {
+    const id = throws ? 12 : 11;
+    const original = Buffer.from('original download');
+    const logs = [];
+    const result = await downloadVideo({ id, video_url: 'http://x/v.mp4' }, {
+      fs, fetch: fetchOf({ chunks: [original] }), videoDir: DIR, inflight: new Map(),
+      ensurePlayable: async () => {
+        if (throws) throw new Error('unexpected conversion failure');
+        return { status: 'failed', codec: 'vp9' };
+      },
+      log: line => logs.push(line),
+    });
+    assert.strictEqual(result.status, 'cached');
+    assert.deepStrictEqual(fs.readFileSync(path.join(DIR, `${id}.mp4`)), original);
+    assert.deepStrictEqual(logs, [
+      `[video-compat] transcode_failed id=${id} codec=${throws ? 'unknown' : 'vp9'}`,
+    ]);
+    assert.deepStrictEqual(fs.readdirSync(DIR).filter(f => f.startsWith(`${id}.`) && f.endsWith('.tmp')), []);
+  });
+}
