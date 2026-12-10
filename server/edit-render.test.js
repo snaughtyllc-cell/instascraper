@@ -165,6 +165,50 @@ test('edit worker failures preserve raw and callback only safe error codes', asy
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
+test('a failed edit retries under a fresh job ID while its old callback is pending', async t => {
+  const { pool, dir } = await setup(t);
+  const first = request();
+  const retry = request({ jobId: 'bbbbbbbb-1111-4222-8333-cccccccccccc',
+    rawUrl: 'https://hq.example/api/filming/edit/raw/a?sig=fresh',
+    uploadUrl: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=fresh' });
+  let releaseFailure, failedCallbackStarted, successfulCallback;
+  const failurePending = new Promise(resolve => { releaseFailure = resolve; });
+  t.after(() => releaseFailure());
+  const failureStarted = new Promise(resolve => { failedCallbackStarted = resolve; });
+  const retryDone = new Promise(resolve => { successfulCallback = resolve; });
+  const downloads = [], uploads = [], callbacks = [];
+  let renders = 0;
+  const worker = createReactRenderWorker({ pool, env: { ...env, REACT_RENDER_CONCURRENCY: '2' }, tempRoot: dir,
+    download: async (url, file) => { downloads.push(url); fs.writeFileSync(file, 'raw'); },
+    probe: async () => ({ width: 180, height: 320, durationSec: 2, hasAudio: true }),
+    editRender: async opts => {
+      if (++renders === 1) throw new Error('ffmpeg_failed');
+      fs.writeFileSync(opts.outputPath, 'edited');
+    },
+    upload: async url => { uploads.push(url); return 'retry-edited-drive-id'; },
+    callback: async (_url, body) => {
+      callbacks.push(body);
+      if (body.jobId === first.jobId) { failedCallbackStarted(); await failurePending; }
+      else successfulCallback();
+    } });
+  await worker.enqueue(first); await failureStarted;
+  await Promise.all([worker.enqueue(retry), worker.enqueue(retry)]); await retryDone;
+  const rows = pool.sqlite.prepare('SELECT job_id,state,payload_json FROM film_react_jobs ORDER BY job_id').all();
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].state, 'failed');
+  assert.equal(rows[1].state, 'done');
+  assert.equal(JSON.parse(rows[0].payload_json).jobId, first.jobId);
+  releaseFailure(); await worker.waitForIdle();
+  assert.equal(renders, 2);
+  assert.deepEqual(downloads, [first.rawUrl, retry.rawUrl]);
+  assert.deepEqual(uploads, [retry.uploadUrl]);
+  assert.deepEqual(callbacks, [{ jobId: first.jobId, state: 'failed', error: 'ffmpeg_failed' },
+    { jobId: retry.jobId, state: 'done', driveFileId: 'retry-edited-drive-id' }]);
+  assert.ok(pool.sqlite.prepare('SELECT payload_json FROM film_react_jobs').all().every(row => row.payload_json === null));
+  await worker.enqueue(retry); await worker.waitForIdle();
+  assert.equal(renders, 2, 'a successful retry remains idempotent');
+});
+
 test('edit API validates service auth and sends accepted edit into shared queue', async t => {
   const oldKey = process.env.FILM_SERVICE_KEY, oldHq = process.env.HQ_PUBLIC_URL;
   process.env.FILM_SERVICE_KEY = env.FILM_SERVICE_KEY; process.env.HQ_PUBLIC_URL = env.HQ_PUBLIC_URL;
