@@ -286,6 +286,17 @@ test('probeVideo rejects invalid metadata with static, secret-free errors', asyn
   }
 });
 
+test('probeVideo reports displayed dimensions for rotated camera-roll clips', async () => {
+  for (const rotation of [90, -90, 270]) {
+    const fake = fakeSpawn({ stdout: JSON.stringify({ format: { duration: '3' }, streams: [
+      { codec_type: 'video', width: 1920, height: 1080, side_data_list: [{ rotation }] },
+    ] }) });
+    assert.deepEqual(await probeVideo('/tmp/rotated.mp4', fake),
+      { durationSec: 3, hasAudio: false, width: 1080, height: 1920 });
+    assert.ok(fake.calls[0].args.includes('format=duration:stream=codec_type,width,height,duration:stream_tags=rotate:stream_side_data=rotation'));
+  }
+});
+
 test('renderVideo times out, kills the process and never exposes child failure output', async () => {
   const fake = fakeSpawn({ hang: true });
   await assert.rejects(renderVideo(options(), { ffmpegPath: '/custom/ffmpeg', timeoutMs: 10, ...fake }),

@@ -35,6 +35,25 @@ function warnNoApifyKey() {
   console.error('[React fetch] no Apify key configured (set REACT_APIFY_API_KEY)');
 }
 
+function tikTokSource(shortcode, value) {
+  try {
+    const url = new URL(value);
+    const match = /^\/@([A-Za-z0-9_.]{1,64})\/video\/(\d+)\/?$/.exec(url.pathname);
+    if (url.protocol !== 'https:' || !['www.tiktok.com', 'tiktok.com', 'm.tiktok.com'].includes(url.hostname)
+      || url.port || url.username || url.password || !match || shortcode !== `tt_${match[2]}`) return null;
+    return { handle: match[1].toLowerCase(), id: match[2] };
+  } catch { return null; }
+}
+
+function allowedTikTokVideoUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.hostname === 'api.apify.com' && !url.port
+      && !url.username && !url.password && !url.hash
+      && /^\/v2\/key-value-stores\/[A-Za-z0-9_-]+\/records\/[^/]+$/.test(url.pathname);
+  } catch { return false; }
+}
+
 function allowedVideoUrl(value) {
   try {
     const url = new URL(value);
@@ -46,7 +65,7 @@ function allowedVideoUrl(value) {
 // Keep the existing capped streaming downloader and temporary-file publication;
 // tighten its transport for fetched references and only retry transient HTTP errors.
 async function downloadReference(post, { videoDir, signal = new AbortController().signal, fetchImpl = fetch, sleep = delay } = {}) {
-  if (!allowedVideoUrl(post.video_url)) throw failure('invalid_video_url');
+  if (!(post.platform === 'tiktok' ? allowedTikTokVideoUrl(post.video_url) : allowedVideoUrl(post.video_url))) throw failure('invalid_video_url');
   for (let attempt = 0; attempt < 3; attempt++) {
     if (signal.aborted) throw failure('fetch_timeout');
     const outcome = await videos.downloadVideo(post, { videoDir, inflight: new Map(),
@@ -147,7 +166,7 @@ function createApifyClient(env = process.env, fetchImpl = fetch, sleep = delay, 
 function createReactFetchWorker({ pool, env = process.env, now = Date.now, apify,
   fetchImpl = fetch, sleep = delay, download = downloadReference, probe = probeVideo,
   budgetStatus = scraper.budgetStatus, recordRunLaunch = scraper.recordRunLaunch,
-  recordRunCompletion = scraper.recordRunCompletion, onReady } = {}) {
+  recordRunCompletion = scraper.recordRunCompletion, onFetched, onReady } = {}) {
   const configuredConcurrency = Number(env.REACT_FETCH_CONCURRENCY);
   const concurrency = Number.isSafeInteger(configuredConcurrency) && configuredConcurrency > 0
     ? Math.min(configuredConcurrency, 2) : 1;
@@ -261,9 +280,14 @@ function createReactFetchWorker({ pool, env = process.env, now = Date.now, apify
 
   async function fetchReference(entry, signal, deadline) {
     const directUrls = [`https://www.instagram.com/reel/${entry.shortcode}/`];
+    const tiktok = entry.source;
     entry.runAttemptIds = [entry.id];
     let items;
-    try {
+    if (tiktok) {
+      items = await fetchActorItems(entry, scraper.TIKTOK_ACTOR_ID,
+        { profiles: [tiktok.handle], resultsPerPage: 50, shouldDownloadVideos: true,
+          shouldDownloadCovers: false, profileScrapeSections: ['videos'] }, signal, entry.id);
+    } else try {
       items = await fetchActorItems(entry, scraper.GENERIC_ACTOR_ID,
         { directUrls, resultsType: 'posts', resultsLimit: 1 }, signal, entry.id);
     } catch (error) {
@@ -271,8 +295,9 @@ function createReactFetchWorker({ pool, env = process.env, now = Date.now, apify
     }
     const usableItem = candidates => Array.isArray(candidates) && candidates.find(candidate => candidate
       && !scraper.isErrorStub(candidate) && typeof candidate.videoUrl === 'string' && allowedVideoUrl(candidate.videoUrl));
-    let item = usableItem(items);
-    if (!item) {
+    let item = tiktok ? (Array.isArray(items) ? items.map(value => scraper.mapTikTokItem(value))
+      .find(value => value?.shortcode === entry.shortcode && allowedTikTokVideoUrl(value.videoUrl)) : null) : usableItem(items);
+    if (!item && !tiktok) {
       // Fall back once after invalid generic input or success without a video.
       // Complete an accepted run's ledger and reserve the additional launch.
       await finalizeRun(entry);
@@ -305,7 +330,7 @@ function createReactFetchWorker({ pool, env = process.env, now = Date.now, apify
     const finalPath = referenceFile(entry.shortcode, env);
     fs.mkdirSync(path.dirname(finalPath), { recursive: true });
     entry.dir = fs.mkdtempSync(path.join(path.dirname(finalPath), `.${entry.shortcode}-`));
-    const outcome = await download({ shortcode: entry.shortcode, video_url: item.videoUrl },
+    const outcome = await download({ shortcode: entry.shortcode, video_url: item.videoUrl, ...(tiktok ? { platform: 'tiktok' } : {}) },
       { videoDir: entry.dir, signal, fetchImpl, sleep });
     if (signal.aborted) throw failure('fetch_timeout');
     const staged = videos.videoFilePath({ shortcode: entry.shortcode }, entry.dir);
@@ -369,6 +394,11 @@ function createReactFetchWorker({ pool, env = process.env, now = Date.now, apify
       }
       console.log(`[Metric] react_fetch outcome=${error || 'ready'}`);
     }
+    if (!error && entry.publishedPath && onFetched) {
+      try { await onFetched(entry.shortcode, { path: entry.publishedPath,
+        durationSec: entry.durationSec }); }
+      catch { console.error('[Reference overlays] enqueue_failed'); }
+    }
     if (!error && entry.publishedPath && entry.analyze && onReady) {
       try { await onReady(entry.shortcode, { path: entry.publishedPath,
         durationSec: entry.durationSec }); }
@@ -406,13 +436,15 @@ function createReactFetchWorker({ pool, env = process.env, now = Date.now, apify
     }
   }
 
-  async function request(shortcode, { analyze = true } = {}) {
-    if (!isValidShortcode(shortcode) || await isTikTokReference(pool, shortcode)) return unavailable();
+  async function request(shortcode, { analyze = true, sourceUrl } = {}) {
+    const source = tikTokSource(shortcode, sourceUrl);
+    if (!isValidShortcode(shortcode) || (await isTikTokReference(pool, shortcode) && !source)) return unavailable();
     // Retain overlapping callers' interest even after a database claim commits
     // but before its transaction promise returns and registers the local claim.
-    const interest = requestInterests.get(shortcode) || { count: 0, analyze: false };
+    const interest = requestInterests.get(shortcode) || { count: 0, analyze: false, source };
     interest.count++;
     interest.analyze ||= analyze;
+    interest.source ||= source;
     requestInterests.set(shortcode, interest);
     try { return await requestReference(shortcode, interest); }
     finally {
@@ -468,7 +500,7 @@ function createReactFetchWorker({ pool, env = process.env, now = Date.now, apify
         WHERE film_react_refs.state <> 'fetching' RETURNING attempts`, [shortcode, stamp, stamp]);
       if (!claimed.rows.length) return { state: 'fetching', launched: false };
       await db.query('INSERT INTO film_react_ref_attempts (attempt_id,shortcode,created_at) VALUES ($1,$2,$3)', [id, shortcode, stamp]);
-      return { state: 'fetching', launched: true, entry: { id, shortcode, attempt: claimed.rows[0].attempts, analyze } };
+      return { state: 'fetching', launched: true, entry: { id, shortcode, attempt: claimed.rows[0].attempts, analyze, source: interest.source } };
     });
     if (result.entry) {
       const { entry } = result;
@@ -496,4 +528,4 @@ function createReactFetchWorker({ pool, env = process.env, now = Date.now, apify
   return { start, request, waitForIdle };
 }
 
-module.exports = { createReactFetchWorker, createApifyClient, downloadReference, allowedVideoUrl, isTikTokReference };
+module.exports = { createReactFetchWorker, createApifyClient, downloadReference, allowedVideoUrl, allowedTikTokVideoUrl, tikTokSource, isTikTokReference };

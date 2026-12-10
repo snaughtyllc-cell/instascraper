@@ -72,6 +72,45 @@ test('TikTok shortcodes never reserve or launch an Instagram reference fetch', a
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM film_react_ref_attempts').get().n, 0);
 });
 
+test('edit TikTok references use verified profile input and select only requested ID', async t => {
+  const launches = [], downloads = [];
+  const id = '7450000000000000000', shortcode = `tt_${id}`;
+  const f = await fixture(t, {
+    apify: { startRun: async (actor, input) => { launches.push({ actor, input }); return { id: 'tt-run', status: 'SUCCEEDED' }; },
+      getItems: async () => [{ id: '999', mediaUrls: ['https://api.apify.com/v2/key-value-stores/test/records/wrong.mp4'] },
+        { id, mediaUrls: ['https://api.apify.com/v2/key-value-stores/test/records/right.mp4'] }] },
+    download: async (post, opts) => {
+      downloads.push(post);
+      fs.writeFileSync(path.join(opts.videoDir, `${post.shortcode}.mp4`), 'video');
+      return { status: 'cached' };
+    },
+  });
+  assert.deepEqual(await f.worker.request(shortcode, { sourceUrl: `https://www.tiktok.com/@Creator/video/${id}` }),
+    { state: 'fetching', launched: true });
+  await f.worker.waitForIdle();
+  assert.deepEqual(launches, [{ actor: 'clockworks~tiktok-scraper', input: { profiles: ['creator'], resultsPerPage: 50,
+    shouldDownloadVideos: true, shouldDownloadCovers: false, profileScrapeSections: ['videos'] } }]);
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].video_url, 'https://api.apify.com/v2/key-value-stores/test/records/right.mp4');
+  assert.equal(downloads[0].platform, 'tiktok');
+  assert.equal(f.db.prepare('SELECT state FROM film_react_refs').get().state, 'ready');
+});
+
+test('TikTok rejects mismatched source URLs and never substitutes another profile video', async t => {
+  const id = '7450000000000000000', shortcode = `tt_${id}`;
+  const f = await fixture(t, { apify: { startRun: async () => ({ id: 'tt-run', status: 'SUCCEEDED' }),
+    getItems: async () => [{ id: '999', mediaUrls: ['https://api.apify.com/v2/key-value-stores/test/records/wrong.mp4'] }] },
+  download: async () => assert.fail('wrong video must not download') });
+  for (const sourceUrl of [`https://evil.test/@Creator/video/${id}`, `https://www.tiktok.com/@Creator/video/123`,
+    `https://www.tiktok.com.evil.test/@Creator/video/${id}`]) {
+    assert.deepEqual(await f.worker.request(shortcode, { sourceUrl }), { state: 'unavailable', launched: false });
+  }
+  await f.worker.request(shortcode, { sourceUrl: `https://www.tiktok.com/@Creator/video/${id}` });
+  await f.worker.waitForIdle();
+  assert.equal(f.db.prepare('SELECT state,error FROM film_react_refs').get().error, 'no_video');
+  assert.equal(f.launches.length, 1, 'must not fall back to Instagram');
+});
+
 test('Instagram references with tt_ prefixes retain their fetch behavior', async t => {
   const f = await fixture(t);
   f.db.prepare('INSERT INTO posts (shortcode) VALUES (?)').run('tt_123456789');
@@ -97,6 +136,22 @@ test('successful fetch publishes its pin before queuing analysis and tolerates a
   assert.equal(calls[0].shortcode, 'analyze_ref');
   assert.equal((await f.worker.request('analyze_ref')).state, 'ready');
   assert.equal(calls.length, 1, 'a cached fetch does not queue duplicate work');
+});
+
+test('edit fetch queues overlays on first successful fetch while speech analysis is disabled', async t => {
+  const overlays = [];
+  const f = await fixture(t, {
+    onFetched: async (shortcode, reference) => {
+      assert.equal(fs.readFileSync(reference.path, 'utf8'), 'video');
+      assert.equal(f.db.prepare('SELECT state FROM film_react_refs WHERE shortcode=?').get(shortcode).state, 'ready');
+      overlays.push({ shortcode, durationSec: reference.durationSec });
+    },
+    onReady: async () => assert.fail('edit must not request speech analysis'),
+  });
+  assert.deepEqual(await f.worker.request('first_edit', { analyze: false }), { state: 'fetching', launched: true });
+  await f.worker.waitForIdle();
+  // No editor poll or second reference request has occurred.
+  assert.deepEqual(overlays, [{ shortcode: 'first_edit', durationSec: 4.5 }]);
 });
 
 test('dance fetch completion skips analysis while concurrent React interest is retained', async t => {

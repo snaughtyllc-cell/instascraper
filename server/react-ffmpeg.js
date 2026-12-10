@@ -181,7 +181,7 @@ async function probeVideo(file, options = {}) {
   const env = options.env || process.env;
   const stdout = await runProcess(options.ffprobePath || env.FFPROBE_PATH || 'ffprobe',
     ['-v', 'error', '-protocol_whitelist', 'file,pipe', '-show_entries',
-      'format=duration:stream=codec_type,width,height,duration', '-of', 'json', file], {
+      'format=duration:stream=codec_type,width,height,duration:stream_tags=rotate:stream_side_data=rotation', '-of', 'json', file], {
       timeoutMs: validTimeout(options.timeoutMs, 30000), spawnImpl: options.spawnImpl, errorPrefix: 'ffprobe',
       nice: resolveFfmpegNice(options.nice ?? env.REACT_FFMPEG_NICE), setPriorityImpl: options.setPriorityImpl,
     });
@@ -199,8 +199,12 @@ async function probeVideo(file, options = {}) {
       !Number.isInteger(video.height) || video.height <= 0) {
     throw new Error('invalid_video');
   }
+  // Match ffmpeg's autorotation and the browser's intrinsic video dimensions.
+  const rotation = Number(video.side_data_list?.find(side => Number.isFinite(Number(side.rotation)))?.rotation
+    ?? video.tags?.rotate ?? 0);
+  const rotated = Number.isFinite(rotation) && Math.abs(rotation % 180) === 90;
   return { durationSec, hasAudio: info.streams.some(stream => stream.codec_type === 'audio'),
-    width: video.width, height: video.height };
+    width: rotated ? video.height : video.width, height: rotated ? video.width : video.height };
 }
 
 async function renderVideo(opts, options = {}) {
