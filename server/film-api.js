@@ -17,6 +17,9 @@ const { createReactFetchWorker, isTikTokReference } = require('./react-fetch');
 const { createReactAnalysisWorker } = require('./react-analysis');
 const { createReferenceOverlayWorker } = require('./reference-overlays');
 
+const { probeVideo } = require('./react-ffmpeg');
+const { decodeSamples, extractAudioSamples, detectAudioOffset } = require('./edit-audio');
+
 const MEDIA_TTL_SECONDS = 6 * 60 * 60;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VISIBLE_SORTED = `posts.sort_status IN ('auto','manual')
@@ -148,6 +151,8 @@ async function reelPresenter(pool, req, res) {
 function registerFilmApi(app, { pool,
   reactAnalysisWorker = createReactAnalysisWorker({ pool }),
   overlayWorker = createReferenceOverlayWorker({ pool }),
+  audioSamples = extractAudioSamples,
+  probeAudio = probeVideo,
   reactWorker = createReactRenderWorker({ pool,
     lookupAnalysis: (shortcode, reference) => reactAnalysisWorker.request(shortcode, reference) }),
   reactFetchWorker = createReactFetchWorker({ pool,
@@ -205,6 +210,7 @@ function registerFilmApi(app, { pool,
     }
     next();
   });
+  router.use('/edit-audio-sync', express.json({ limit: '1400kb' }));
   router.use(express.json());
 
   router.post('/react-reference', asyncHandler(async (req, res) => {
@@ -258,9 +264,14 @@ function registerFilmApi(app, { pool,
     originalUrl.searchParams.set('variant', 'original');
     originalUrl.searchParams.set('exp', String(exp));
     originalUrl.searchParams.set('sig', reactMediaSignature(shortcode, exp, secret, 'original'));
+    let audioAvailable = false;
+    if (mode === 'edit') {
+      try { audioAvailable = (await probeAudio(reference?.path || getPinnedReferencePath(shortcode))).hasAudio === true; }
+      catch { /* A reference video can remain available without audio. */ }
+    }
     return res.json({ videoUrl: mode !== 'react' ? originalUrl.href : url.href,
       originalVideoUrl: originalUrl.href, durationSec: durationSec ?? overlays.durationSec ?? null, analysis,
-      ...(mode === 'edit' ? { overlays: overlays.overlays, overlaysState: overlays.state } : {}) });
+      ...(mode === 'edit' ? { overlays: overlays.overlays, overlaysState: overlays.state, audioAvailable } : {}) });
   }));
 
   router.post('/react-prefetch', asyncHandler(async (req, res) => {
@@ -286,6 +297,19 @@ function registerFilmApi(app, { pool,
       if (result.launched) queued++;
     }
     return res.status(202).json({ queued });
+  }));
+
+  router.post('/edit-audio-sync', asyncHandler(async (req, res) => {
+    const samples = decodeSamples(req.body?.samples);
+    if (req.body?.sampleRate !== 8000 || !samples || !isValidShortcode(req.body?.reference?.shortcode)) {
+      return res.status(400).json({ error: 'invalid_audio_sync' });
+    }
+    try {
+      const reference = await ensureReactReference(pool, req.body.reference.shortcode);
+      if (!reference) return res.json({ offset_s: 0, available: false });
+      const referenceSamples = await audioSamples(reference.path);
+      return res.json({ offset_s: detectAudioOffset(samples, referenceSamples), available: true });
+    } catch { return res.json({ offset_s: 0, available: false }); }
   }));
 
   router.post('/edit-render', asyncHandler(async (req, res) => {

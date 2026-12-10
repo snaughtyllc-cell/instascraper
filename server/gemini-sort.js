@@ -277,7 +277,7 @@ function estimateCostUsd(usage, cfg) {
 }
 
 async function describeReferenceOverlays({ filePath, durationSec }, { client, model = sortConfig().model, signal } = {}) {
-  const { cleanOverlays } = require('./edit-spec');
+  const { cleanReferenceOverlays } = require('./edit-spec');
   return withVideoPart(filePath, { client, signal }, async part => {
     const response = await retry(() => {
       signal?.throwIfAborted();
@@ -288,7 +288,8 @@ async function describeReferenceOverlays({ filePath, durationSec }, { client, mo
         + 'Return up to 8 text layers; retain visible line breaks. Each text is at most 120 characters. '
         + 'start_s/end_s are seconds, x/y are the centre of the text box, w its width, and size the font height, '
         + 'all spatial values normalized 0..1 of the full video frame. Use align left/center/right; '
-        + 'style plain/stroke/box; color and box_color are #RRGGBB. A persistent title spans the whole duration. '
+        + 'Always use style plain, color #FFFFFF and box_color #FFFFFF for Normal plain white text without an outline. '
+        + 'Never infer or add a box background; the editor chooses Box explicitly. A persistent title spans the whole duration. '
         + `Duration: ${durationSec} seconds. Return {"overlays":[]} if there is no text.` }] }],
       config: { mediaResolution: 'MEDIA_RESOLUTION_LOW', thinkingConfig: { thinkingLevel: 'MINIMAL' },
         responseMimeType: 'application/json', temperature: 0, ...(signal ? { abortSignal: signal } : {}),
@@ -298,11 +299,11 @@ async function describeReferenceOverlays({ filePath, durationSec }, { client, mo
             properties: { text: { type: 'string', maxLength: 120 },
               ...Object.fromEntries(['start_s', 'end_s', 'x', 'y', 'w', 'size'].map(key => [key, { type: 'number' }])),
               align: { type: 'string', enum: ['left', 'center', 'right'] },
-              style: { type: 'string', enum: ['plain', 'stroke', 'box'] },
-              color: { type: 'string' }, box_color: { type: 'string' } } } } } },
+              style: { type: 'string', enum: ['plain'] },
+              color: { type: 'string', enum: ['#FFFFFF'] }, box_color: { type: 'string', enum: ['#FFFFFF'] } } } } } },
       } });
     });
-    return { overlays: cleanOverlays(JSON.parse(response.text)?.overlays, durationSec), usage: {
+    return { overlays: cleanReferenceOverlays(JSON.parse(response.text)?.overlays, durationSec), usage: {
       inTokens: Number(response.usageMetadata?.promptTokenCount) || 0,
       outTokens: Number(response.usageMetadata?.candidatesTokenCount) || 0,
     } };

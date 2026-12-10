@@ -11,7 +11,7 @@ function isReactRenderRequest(value) {
   if (typeof value !== 'string') return false;
   try {
     // Express accepts case-insensitive paths and a trailing slash by default.
-    return /^\/film\/v1\/react-render\/?$/i.test(new URL(value, 'http://local').pathname);
+    return /^\/film\/v1\/(react-render|edit-render|edit-audio-sync)\/?$/i.test(new URL(value, 'http://local').pathname);
   } catch { return false; }
 }
 
@@ -31,13 +31,13 @@ function containsReactSecrets(value, seen = new WeakSet()) {
     if (process.env.FILM_SERVICE_KEY && value.includes(process.env.FILM_SERVICE_KEY)) return true;
     if (process.env.APIFY_API_KEY && value.includes(process.env.APIFY_API_KEY)) return true;
     if (process.env.REACT_APIFY_API_KEY && value.includes(process.env.REACT_APIFY_API_KEY)) return true;
-    if (/upload_id|["'](?:uploadUrl|rawUrl|callbackUrl)["']\s*:/i.test(value)) return true;
+    if (/upload_id|["'](?:originalUploadUrl|uploadUrl|rawUrl|callbackUrl|samples)["']\s*:/i.test(value)) return true;
     return (value.match(/https?:\/\/[^\s"'<>\\]+|\/film\/v1\/(?:react-media|media|thumb)\/[^\s"'<>\\]+/gi) || []).some(isReactMediaUrl);
   }
   if (!value || typeof value !== 'object' || seen.has(value)) return false;
   seen.add(value);
   return Object.entries(value).some(([key, entry]) =>
-    /^(uploadUrl|rawUrl|callbackUrl|upload_id)$/i.test(key) || containsReactSecrets(entry, seen));
+    /^(originalUploadUrl|uploadUrl|rawUrl|callbackUrl|upload_id|samples)$/i.test(key) || containsReactSecrets(entry, seen));
 }
 
 function filterBreadcrumb(breadcrumb) {
@@ -52,7 +52,7 @@ function filterEvent(event) {
     // Keep the error useful, without attaching the bearer credential, signed
     // source URLs, resumable upload capability, cookies, or arbitrary headers.
     const { sdkProcessingMetadata, ...safeEvent } = event;
-    event = { ...safeEvent, request: { method: request?.method || normalized?.method, url: '/film/v1/react-render' } };
+    event = { ...safeEvent, request: { method: request?.method || normalized?.method, url: new URL(request?.url || normalized.url, 'http://local').pathname.toLowerCase().replace(/\/$/, '') } };
   }
   if (event.breadcrumbs) event = { ...event, breadcrumbs: event.breadcrumbs.filter(filterBreadcrumb) };
   return containsReactSecrets(event) ? null : event;
