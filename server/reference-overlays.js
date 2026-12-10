@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const { sortConfig } = require('./sort-status');
 const { attemptsToday, withSortLock } = require('./sort-runner');
 const { describeReferenceOverlays, estimateCostUsd, makeGeminiClient } = require('./gemini-sort');
-const { cleanOverlays } = require('./edit-spec');
+const { cleanReferenceOverlays } = require('./edit-spec');
 const { referenceFile, usableFile, ensureReactReference } = require('./react-reference');
 const { probeVideo } = require('./react-ffmpeg');
 
@@ -26,7 +26,7 @@ function createReferenceOverlayWorker({ pool, env = process.env, describe = desc
       const cached = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (cached.version === 1 && Number.isFinite(cached.durationSec) && cached.durationSec > 0) {
         return { state: 'ready', durationSec: cached.durationSec,
-          overlays: cleanOverlays(cached.overlays, cached.durationSec) };
+          overlays: cleanReferenceOverlays(cached.overlays, cached.durationSec) };
       }
     } catch { /* Missing or invalid sidecar may be regenerated. */ }
     return { state: entries.get(shortcode) || 'failed', overlays: [] };
@@ -60,7 +60,7 @@ function createReferenceOverlayWorker({ pool, env = process.env, describe = desc
       const file = fileFor(shortcode), temporary = `${file}.${crypto.randomBytes(8).toString('hex')}.tmp`;
       fs.mkdirSync(path.dirname(file), { recursive: true });
       try {
-        fs.writeFileSync(temporary, JSON.stringify({ version: 1, durationSec, overlays: cleanOverlays(result.overlays, durationSec) }));
+        fs.writeFileSync(temporary, JSON.stringify({ version: 1, durationSec, overlays: cleanReferenceOverlays(result.overlays, durationSec) }));
         fs.renameSync(temporary, file);
       } finally { fs.rmSync(temporary, { force: true }); }
     };

@@ -22,6 +22,12 @@ async function ensureFilmTables(db, { isPg }) {
     created_at TEXT NOT NULL DEFAULT ${now},
     updated_at TEXT NOT NULL DEFAULT ${now}
   )`);
+  const jobColumns = await db.query(isPg
+    ? "SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'film_react_jobs'"
+    : 'PRAGMA table_info(film_react_jobs)');
+  if (!jobColumns.rows.some(row => row.name === 'original_file_id')) {
+    await db.query(`ALTER TABLE film_react_jobs ADD COLUMN ${isPg ? 'IF NOT EXISTS ' : ''}original_file_id TEXT`);
+  }
   await db.query(`CREATE TABLE IF NOT EXISTS film_react_refs (
     shortcode TEXT PRIMARY KEY,
     state TEXT NOT NULL,

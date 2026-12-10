@@ -49,7 +49,7 @@ test('HTTP instrumentation excludes media capabilities, Apify and all allowed HQ
     'https://api.apify.com.attacker.test/items', 'https://fbcdn.net.attacker.test/video', 'malformed']) {
     assert.equal(http.ignoreOutgoingRequests(url), false);
   }
-  for (const url of ['/film/v1/react-render', '/FILM/v1/REACT-RENDER/?ignored=1', 'https://scraper.example/film/v1/react-render']) {
+  for (const url of ['/film/v1/edit-render', '/film/v1/edit-audio-sync', '/film/v1/react-render', '/FILM/v1/REACT-RENDER/?ignored=1', 'https://scraper.example/film/v1/react-render']) {
     assert.equal(http.ignoreIncomingRequestBody(url), true);
   }
   assert.equal(http.ignoreIncomingRequestBody('/film/v1/react-reference'), false);
@@ -144,4 +144,14 @@ test('final event filter drops secrets anywhere and keeps unrelated telemetry in
     message: 'normal server failure', request: { url: 'https://scraper.example/models', headers: { 'X-Request-ID': 'abc' }, data: { name: 'model' } },
   };
   assert.equal(options.beforeSend(unrelated), unrelated);
+});
+
+
+test('edit sync events omit microphone PCM and original upload capabilities', () => {
+  const options = instrument();
+  const filtered = options.beforeSend({ request: { method: 'POST', url: '/film/v1/edit-audio-sync', data: { samples: 'secret PCM' } } });
+  assert.equal(filtered.request.url, '/film/v1/edit-audio-sync');
+  assert.equal(filtered.request.data, undefined);
+  assert.equal(options.beforeBreadcrumb({ data: { originalUploadUrl: 'secret' } }), null);
+  assert.equal(options.beforeSendLog({ data: { samples: 'secret PCM' } }), null);
 });

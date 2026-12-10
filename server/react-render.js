@@ -5,7 +5,7 @@ const { buildFfmpegArgs, probeVideo, renderVideo, resolveFfmpegThreads, resolveF
 const transfer = require('./react-transfer');
 const { usableFile, markDanceReference } = require('./react-reference');
 
-const { validEditSpec } = require('./edit-spec');
+const { validEditSpec, editAudio } = require('./edit-spec');
 const { renderEditVideo } = require('./edit-ffmpeg');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -17,6 +17,9 @@ function validateRenderRequest(body, env = process.env) {
   if (body.output === 'edit') {
     if (!validEditSpec(body.editSpec)) return 'invalid_edit_spec';
     if (!transfer.isDriveUploadUrl(body.uploadUrl)) return 'invalid_upload_url';
+    if ((body.editSpec.version === 2 || body.originalUploadUrl !== undefined)
+      && (!transfer.isDriveUploadUrl(body.originalUploadUrl) || body.originalUploadUrl === body.uploadUrl)) return 'invalid_original_upload_url';
+    if (body.reference !== undefined && (!body.reference || !SHORTCODE.test(body.reference.shortcode))) return 'invalid_reference';
     if (!transfer.isHqUrl(body.rawUrl, env)) return 'invalid_raw_url';
     if (!transfer.isHqUrl(body.callbackUrl, env)) return 'invalid_callback_url';
     return null;
@@ -74,16 +77,16 @@ function createReactRenderWorker({ pool, env = process.env, download = transfer.
     return analysisWorker.request(shortcode, reference);
   }
 
-  async function persist(jobId, state, error = null, driveFileId = null) {
-    await pool.query(`UPDATE film_react_jobs SET state=$1, error=$2, drive_file_id=$3, updated_at=$4 WHERE job_id=$5`,
-      [state, error, driveFileId, new Date().toISOString(), jobId]);
+  async function persist(jobId, state, error = null, driveFileId = null, originalFileId = null) {
+    await pool.query(`UPDATE film_react_jobs SET state=$1, error=$2, drive_file_id=$3, original_file_id=$4, updated_at=$5 WHERE job_id=$6`,
+      [state, error, driveFileId, originalFileId, new Date().toISOString(), jobId]);
     jobs.set(jobId, state);
   }
 
-  async function notify(body, state, error, driveFileId) {
+  async function notify(body, state, error, driveFileId, originalFileId) {
     try {
       await callback(body.callbackUrl, state === 'done'
-        ? { jobId: body.jobId, state, driveFileId } : { jobId: body.jobId, state: 'failed', error },
+        ? { jobId: body.jobId, state, driveFileId, ...(body.output === 'edit' && originalFileId ? { originalFileId } : {}) } : { jobId: body.jobId, state: 'failed', error },
       { serviceKey: env.FILM_SERVICE_KEY, allowedUrl: url => transfer.isHqUrl(url, env) });
     } catch (callbackError) {
       if (callbackError?.code !== 'callback_http_error') {
@@ -105,14 +108,14 @@ function createReactRenderWorker({ pool, env = process.env, download = transfer.
       if (entry.state === 'running') {
         await persist(body.jobId, 'failed', 'worker_restarted');
         await notify(body, 'failed', 'worker_restarted');
-      } else await notify(body, entry.state, entry.error, entry.driveFileId);
+      } else await notify(body, entry.state, entry.error, entry.driveFileId, entry.originalFileId);
       return;
     }
     const claim = await pool.query("UPDATE film_react_jobs SET state='running', updated_at=$1 WHERE job_id=$2 AND state='queued'",
       [new Date().toISOString(), body.jobId]);
     if (!claim.rowCount) return;
     jobs.set(body.jobId, 'running');
-    let dir, driveFileId, failure;
+    let dir, driveFileId, originalFileId, failure;
     try {
       dir = fs.mkdtempSync(path.join(tempRoot, 'film-react-'));
       const rawPath = path.join(dir, 'raw'), referenceDownload = path.join(dir, 'reference');
@@ -123,11 +126,25 @@ function createReactRenderWorker({ pool, env = process.env, download = transfer.
       });
       if (body.output === 'edit') {
         const raw = await probe(rawPath, { ffprobePath: env.FFPROBE_PATH || 'ffprobe', nice });
-        await editRender({ rawPath, outputPath, editSpec: body.editSpec, rawDuration: raw.durationSec,
+        let referencePath, referenceHasAudio = false;
+        if (editAudio(body.editSpec).source === 'reference' && body.reference) {
+          try {
+            const reference = await ensureReference(pool, body.reference.shortcode);
+            if (reference) {
+              const metadata = await probe(reference.path, { ffprobePath: env.FFPROBE_PATH || 'ffprobe', nice });
+              referenceHasAudio = metadata.hasAudio;
+              if (referenceHasAudio) referencePath = reference.path;
+            }
+          } catch { /* Keep her sound when a reference disappears or has no audio. */ }
+        }
+        const originalPath = path.join(dir, 'original.mp4');
+        await editRender({ rawPath, outputPath, originalPath, referencePath, referenceHasAudio,
+          rawHasAudio: raw.hasAudio, editSpec: body.editSpec, rawDuration: raw.durationSec,
           rawWidth: raw.width, rawHeight: raw.height },
         { ffmpegPath: env.FFMPEG_PATH || 'ffmpeg', threads, nice,
           timeoutMs: positiveNumber(env.REACT_RENDER_TIMEOUT_SEC, 900) * 1000 });
         driveFileId = await upload(body.uploadUrl, outputPath);
+        if (body.originalUploadUrl) originalFileId = await upload(body.originalUploadUrl, originalPath);
       } else {
         let referencePath, analysis = null;
         if (body.reference.kind === 'instagram') {
@@ -165,8 +182,8 @@ function createReactRenderWorker({ pool, env = process.env, download = transfer.
     } catch (error) { failure = safeError(error); }
     finally { if (dir) fs.rmSync(dir, { recursive: true, force: true }); }
     const state = failure ? 'failed' : 'done';
-    await persist(body.jobId, state, failure || null, driveFileId || null);
-    await notify(body, state, failure, driveFileId);
+    await persist(body.jobId, state, failure || null, driveFileId || null, originalFileId || null);
+    await notify(body, state, failure, driveFileId, originalFileId);
   }
 
   function pump() {
@@ -194,7 +211,7 @@ function createReactRenderWorker({ pool, env = process.env, download = transfer.
         }
         body.jobId = row.job_id;
         jobs.set(row.job_id, row.state);
-        recovered.push({ body, state: row.state, error: row.error, driveFileId: row.drive_file_id });
+        recovered.push({ body, state: row.state, error: row.error, driveFileId: row.drive_file_id, originalFileId: row.original_file_id });
       }
       queue.push(...recovered);
       pump();
