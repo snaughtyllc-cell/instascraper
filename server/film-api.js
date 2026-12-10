@@ -15,6 +15,7 @@ const { isValidShortcode, ensureReactReference, getPinnedReferencePath, markDanc
 const { createReactRenderWorker, validateRenderRequest } = require('./react-render');
 const { createReactFetchWorker, isTikTokReference } = require('./react-fetch');
 const { createReactAnalysisWorker } = require('./react-analysis');
+const { createReferenceOverlayWorker } = require('./reference-overlays');
 
 const MEDIA_TTL_SECONDS = 6 * 60 * 60;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -146,10 +147,14 @@ async function reelPresenter(pool, req, res) {
 
 function registerFilmApi(app, { pool,
   reactAnalysisWorker = createReactAnalysisWorker({ pool }),
+  overlayWorker = createReferenceOverlayWorker({ pool }),
   reactWorker = createReactRenderWorker({ pool,
     lookupAnalysis: (shortcode, reference) => reactAnalysisWorker.request(shortcode, reference) }),
   reactFetchWorker = createReactFetchWorker({ pool,
-    onReady: (shortcode, reference) => reactAnalysisWorker.request(shortcode, reference) }) }) {
+    onFetched: (shortcode, reference) => overlayWorker.request(shortcode, reference),
+    onReady: async (shortcode, reference) => {
+      if (!(await isTikTokReference(pool, shortcode))) return reactAnalysisWorker.request(shortcode, reference);
+    } }) }) {
   const router = express.Router();
 
   router.get('/react-media/:shortcode', signedReactMedia, asyncHandler(async (req, res) => {
@@ -208,7 +213,7 @@ function registerFilmApi(app, { pool,
       return res.status(400).json({ error: 'invalid_fetch' });
     }
     const mode = req.body.mode === undefined ? 'react' : req.body.mode;
-    if (!['react', 'dance'].includes(mode)) return res.status(400).json({ error: 'invalid_mode' });
+    if (!['react', 'dance', 'edit'].includes(mode)) return res.status(400).json({ error: 'invalid_mode' });
     if (mode === 'react' && await isTikTokReference(pool, req.body.shortcode)) {
       return res.status(404).json({ error: 'reel_not_available' });
     }
@@ -224,11 +229,15 @@ function registerFilmApi(app, { pool,
         if (existing.rows[0]?.state === 'fetching') return res.status(202).json({ state: 'fetching' });
         return res.status(404).json({ error: 'reel_not_available' });
       }
-      const result = await reactFetchWorker.request(shortcode, { analyze: mode === 'react' });
+      const result = await reactFetchWorker.request(shortcode, { analyze: mode === 'react',
+        ...(mode === 'edit' ? { sourceUrl: req.body.sourceUrl } : {}) });
       if (result.state === 'fetching') return res.status(202).json({ state: 'fetching' });
       if (result.state !== 'ready') return res.status(404).json({ error: 'reel_not_available' });
       durationSec = result.durationSec;
     }
+    const overlays = await overlayWorker.request(shortcode, reference || {
+      path: getPinnedReferencePath(shortcode), durationSec,
+    });
     let analysis = null;
     if (mode === 'react') {
       try {
@@ -249,8 +258,9 @@ function registerFilmApi(app, { pool,
     originalUrl.searchParams.set('variant', 'original');
     originalUrl.searchParams.set('exp', String(exp));
     originalUrl.searchParams.set('sig', reactMediaSignature(shortcode, exp, secret, 'original'));
-    return res.json({ videoUrl: mode === 'dance' ? originalUrl.href : url.href,
-      originalVideoUrl: originalUrl.href, durationSec: durationSec ?? null, analysis });
+    return res.json({ videoUrl: mode !== 'react' ? originalUrl.href : url.href,
+      originalVideoUrl: originalUrl.href, durationSec: durationSec ?? overlays.durationSec ?? null, analysis,
+      ...(mode === 'edit' ? { overlays: overlays.overlays, overlaysState: overlays.state } : {}) });
   }));
 
   router.post('/react-prefetch', asyncHandler(async (req, res) => {
@@ -261,17 +271,34 @@ function registerFilmApi(app, { pool,
     }
     let queued = 0;
     for (const shortcode of new Set(shortcodes)) {
-      if (await isTikTokReference(pool, shortcode)) continue;
-      if (getPinnedReferencePath(shortcode)) continue;
+      if (getPinnedReferencePath(shortcode)) {
+        await overlayWorker.request(shortcode);
+        continue;
+      }
       const existing = await pool.query('SELECT id FROM posts WHERE shortcode = $1 LIMIT 1', [shortcode]);
-      if (existing.rows.length) continue;
+      if (existing.rows.length) {
+        const reference = await ensureReactReference(pool, shortcode);
+        if (reference) await overlayWorker.request(shortcode, reference);
+        continue;
+      }
+      if (await isTikTokReference(pool, shortcode)) continue;
       const result = await reactFetchWorker.request(shortcode);
       if (result.launched) queued++;
     }
     return res.status(202).json({ queued });
   }));
 
+  router.post('/edit-render', asyncHandler(async (req, res) => {
+    const body = { ...req.body, output: 'edit' };
+    const error = validateRenderRequest(body);
+    if (error) return res.status(400).json({ error });
+    try { await reactWorker.enqueue(body); }
+    catch { return res.status(503).json({ error: 'render_unavailable' }); }
+    return res.status(202).json({ accepted: true });
+  }));
+
   router.post('/react-render', asyncHandler(async (req, res) => {
+    if (req.body?.output === 'edit') return res.status(400).json({ error: 'invalid_output' });
     const error = validateRenderRequest(req.body);
     if (error) return res.status(400).json({ error });
     if (req.body.output !== 'dance' && req.body.reference.kind === 'instagram'

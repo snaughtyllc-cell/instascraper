@@ -5,12 +5,22 @@ const { buildFfmpegArgs, probeVideo, renderVideo, resolveFfmpegThreads, resolveF
 const transfer = require('./react-transfer');
 const { usableFile, markDanceReference } = require('./react-reference');
 
+const { validEditSpec } = require('./edit-spec');
+const { renderEditVideo } = require('./edit-ffmpeg');
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHORTCODE = /^[A-Za-z0-9_-]{5,64}$/;
 
 function validateRenderRequest(body, env = process.env) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return 'invalid_request';
   if (typeof body.jobId !== 'string' || !UUID.test(body.jobId)) return 'invalid_job_id';
+  if (body.output === 'edit') {
+    if (!validEditSpec(body.editSpec)) return 'invalid_edit_spec';
+    if (!transfer.isDriveUploadUrl(body.uploadUrl)) return 'invalid_upload_url';
+    if (!transfer.isHqUrl(body.rawUrl, env)) return 'invalid_raw_url';
+    if (!transfer.isHqUrl(body.callbackUrl, env)) return 'invalid_callback_url';
+    return null;
+  }
   const { crop } = body;
   if (!crop || typeof crop.top !== 'number' || typeof crop.height !== 'number'
     || !Number.isFinite(crop.top) || !Number.isFinite(crop.height)
@@ -47,7 +57,7 @@ const safeError = error => {
 };
 
 function createReactRenderWorker({ pool, env = process.env, download = transfer.downloadFile,
-  probe = probeVideo, render = renderVideo, upload = transfer.uploadOutput, callback = transfer.sendCallback,
+  probe = probeVideo, render = renderVideo, editRender = renderEditVideo, upload = transfer.uploadOutput, callback = transfer.sendCallback,
   ensureReference = (db, shortcode) => require('./react-reference').ensureReactReference(db, shortcode, { env }),
   lookupAnalysis,
   tempRoot = os.tmpdir() }) {
@@ -111,38 +121,47 @@ function createReactRenderWorker({ pool, env = process.env, download = transfer.
       await download(body.rawUrl, rawPath, {
         maxBytes: positiveNumber(env.REACT_RAW_MAX_MB, 1024) * 1024 * 1024, allowedUrl,
       });
-      let referencePath, analysis = null;
-      if (body.reference.kind === 'instagram') {
-        if (body.output === 'dance') markDanceReference(body.reference.shortcode, env);
-        const ref = await ensureReference(pool, body.reference.shortcode);
-        if (!ref) throw Object.assign(new Error('reference_not_available'), { code: 'reference_not_available' });
-        referencePath = ref.path;
-        if (body.output !== 'dance') {
-          // Analysis is an enhancement: failed, pending or missing cached results
-          // must leave an otherwise available Instagram reference renderable.
-          try {
-            const result = await getAnalysis(body.reference.shortcode, ref);
-            if (result?.state === 'ready' && result.analysis && typeof result.path === 'string' &&
-                usableFile(result.path)) {
-              referencePath = result.path;
-              analysis = result.analysis;
-            }
-          } catch { /* The original reference remains usable after analysis failure. */ }
-        }
+      if (body.output === 'edit') {
+        const raw = await probe(rawPath, { ffprobePath: env.FFPROBE_PATH || 'ffprobe', nice });
+        await editRender({ rawPath, outputPath, editSpec: body.editSpec, rawDuration: raw.durationSec,
+          rawWidth: raw.width, rawHeight: raw.height },
+        { ffmpegPath: env.FFMPEG_PATH || 'ffmpeg', threads, nice,
+          timeoutMs: positiveNumber(env.REACT_RENDER_TIMEOUT_SEC, 900) * 1000 });
+        driveFileId = await upload(body.uploadUrl, outputPath);
       } else {
-        await download(body.reference.url, referenceDownload, { maxBytes: 500 * 1024 * 1024, allowedUrl });
-        referencePath = referenceDownload;
+        let referencePath, analysis = null;
+        if (body.reference.kind === 'instagram') {
+          if (body.output === 'dance') markDanceReference(body.reference.shortcode, env);
+          const ref = await ensureReference(pool, body.reference.shortcode);
+          if (!ref) throw Object.assign(new Error('reference_not_available'), { code: 'reference_not_available' });
+          referencePath = ref.path;
+          if (body.output !== 'dance') {
+            // Analysis is an enhancement: failed, pending or missing cached results
+            // must leave an otherwise available Instagram reference renderable.
+            try {
+              const result = await getAnalysis(body.reference.shortcode, ref);
+              if (result?.state === 'ready' && result.analysis && typeof result.path === 'string' &&
+                  usableFile(result.path)) {
+                referencePath = result.path;
+                analysis = result.analysis;
+              }
+            } catch { /* The original reference remains usable after analysis failure. */ }
+          }
+        } else {
+          await download(body.reference.url, referenceDownload, { maxBytes: 500 * 1024 * 1024, allowedUrl });
+          referencePath = referenceDownload;
+        }
+        const raw = await probe(rawPath, { ffprobePath: env.FFPROBE_PATH || 'ffprobe', nice });
+        const reference = await probe(referencePath, { ffprobePath: env.FFPROBE_PATH || 'ffprobe', nice });
+        if (['stitched', 'dance'].includes(body.output) && body.syncMs < 0 && -body.syncMs / 1000 >= reference.durationSec) {
+          throw Object.assign(new Error('reference_seek_out_of_range'), { code: 'reference_seek_out_of_range' });
+        }
+        await render({ ...body, analysis, rawPath, referencePath, outputPath, rawDuration: raw.durationSec,
+          rawHasAudio: raw.hasAudio, referenceHasAudio: reference.hasAudio },
+        { ffmpegPath: env.FFMPEG_PATH || 'ffmpeg', threads, nice, freezeMarginSec,
+          timeoutMs: positiveNumber(env.REACT_RENDER_TIMEOUT_SEC, 900) * 1000 });
+        driveFileId = await upload(body.uploadUrl, outputPath);
       }
-      const raw = await probe(rawPath, { ffprobePath: env.FFPROBE_PATH || 'ffprobe', nice });
-      const reference = await probe(referencePath, { ffprobePath: env.FFPROBE_PATH || 'ffprobe', nice });
-      if (['stitched', 'dance'].includes(body.output) && body.syncMs < 0 && -body.syncMs / 1000 >= reference.durationSec) {
-        throw Object.assign(new Error('reference_seek_out_of_range'), { code: 'reference_seek_out_of_range' });
-      }
-      await render({ ...body, analysis, rawPath, referencePath, outputPath, rawDuration: raw.durationSec,
-        rawHasAudio: raw.hasAudio, referenceHasAudio: reference.hasAudio },
-      { ffmpegPath: env.FFMPEG_PATH || 'ffmpeg', threads, nice, freezeMarginSec,
-        timeoutMs: positiveNumber(env.REACT_RENDER_TIMEOUT_SEC, 900) * 1000 });
-      driveFileId = await upload(body.uploadUrl, outputPath);
     } catch (error) { failure = safeError(error); }
     finally { if (dir) fs.rmSync(dir, { recursive: true, force: true }); }
     const state = failure ? 'failed' : 'done';
